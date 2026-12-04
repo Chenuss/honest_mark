@@ -177,6 +177,26 @@ def send_crpt_email(
     return {"sent": True, "message_id": message_id, "attachments": attachments_meta}
 
 
+def persist_uploads(files: Optional[Iterable]) -> list:
+    """Загрузить содержимое UploadFile в память и вернуть пары (имя, bytes).
+
+    Нужно для двухшагового флоу «предпросмотр → отправка»: между POST-запросами
+    временные файлы загрузки недоступны, поэтому байты храним в state формы.
+    """
+    persisted = []
+    for f in files or []:
+        filename = getattr(f, "filename", None)
+        if not filename:
+            continue
+        content = f.file.read()
+        try:
+            f.file.seek(0)  # на случай повторного чтения
+        except Exception:
+            pass
+        persisted.append((filename, content))
+    return persisted
+
+
 def build_new_email_preview(
     subject: str,
     body: str,
@@ -243,6 +263,57 @@ def create_crpt_ticket(
     inn = inn or config.ENTERPRISE_DEFAULTS["inn"]
 
     full_body = build_email_body(enterprise, inn, body)
+    return _create_case_with_body(
+        db=db, subject=subject, full_body=full_body, enterprise=enterprise, inn=inn,
+        files=files, gtin=gtin, error_code=error_code, doc_id=doc_id,
+        api_error_object=api_error_object, related_internal_ticket_id=related_internal_ticket_id,
+        created_by_id=created_by_id,
+    )
+
+
+def create_crpt_ticket_raw_body(
+    db: Session,
+    subject: str,
+    full_body: str,
+    enterprise: Optional[str] = None,
+    inn: Optional[str] = None,
+    files: Optional[Iterable] = None,
+    gtin: Optional[str] = None,
+    error_code: Optional[str] = None,
+    doc_id: Optional[str] = None,
+    api_error_object: Optional[str] = None,
+    related_internal_ticket_id: Optional[int] = None,
+    created_by_id: Optional[int] = None,
+) -> CrptSupportCase:
+    """То же, что create_crpt_ticket, но тело письма уходит как есть.
+
+    Используется после предпросмотра: пользователь уже видел и отредактировал
+    полный текст (включая шапку), пересобирать его нельзя.
+    """
+    enterprise = enterprise or config.ENTERPRISE_DEFAULTS["enterprise_name"]
+    inn = inn or config.ENTERPRISE_DEFAULTS["inn"]
+    return _create_case_with_body(
+        db=db, subject=subject, full_body=full_body, enterprise=enterprise, inn=inn,
+        files=files, gtin=gtin, error_code=error_code, doc_id=doc_id,
+        api_error_object=api_error_object, related_internal_ticket_id=related_internal_ticket_id,
+        created_by_id=created_by_id,
+    )
+
+
+def _create_case_with_body(
+    db: Session,
+    subject: str,
+    full_body: str,
+    enterprise: str,
+    inn: str,
+    files: Optional[Iterable] = None,
+    gtin: Optional[str] = None,
+    error_code: Optional[str] = None,
+    doc_id: Optional[str] = None,
+    api_error_object: Optional[str] = None,
+    related_internal_ticket_id: Optional[int] = None,
+    created_by_id: Optional[int] = None,
+) -> CrptSupportCase:
     result = send_crpt_email(subject=subject, body=full_body, files=files)
 
     # Извлекаем SR из темы (ЦРПТ отвечает «Re: <тема>» или «Изменение SR… <тема>») —

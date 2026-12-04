@@ -42,6 +42,12 @@
     <a href="/crpt-support" style="color:var(--brand-accent);text-decoration:none;"><i class="bi bi-arrow-left me-1"></i>ТП ЧЗ — все обращения</a>
   </nav>
 
+  {% if request.query_params.get('msg') %}
+  <div class="card-dark p-3 mb-3" style="border-left:3px solid var(--brand-accent);font-size:.88rem;">
+    <i class="bi bi-info-circle me-1" style="color:var(--brand-accent);"></i>{{ request.query_params.get('msg') }}
+  </div>
+  {% endif %}
+
   {% if request.query_params.get('clarified') %}
   <div class="card-dark p-3 mb-3" style="border-left:3px solid var(--brand-success);font-size:.88rem;">
     <i class="bi bi-send-check me-1" style="color:var(--brand-success);"></i>Уточнение отправлено в ЦРПТ, отсчёт 48ч возобновлён.
@@ -110,6 +116,58 @@
       <i class="bi bi-check-circle me-1"></i>Решение от ЦРПТ
     </div>
     <div style="line-height:1.6;white-space:pre-wrap;font-size:.9rem;overflow-wrap:break-word;">{{ case.result_text | crpt_display_body }}</div>
+    {% if user.role.value == 'admin' and case.status.value in ('RESOLVED', 'CLOSED') %}
+    <div class="mt-3 pt-3" style="border-top:1px solid var(--brand-surface-light);">
+      <a href="/crpt-support/{{ case.sr_number }}/reopen" class="btn btn-outline-danger btn-sm">
+        <i class="bi bi-arrow-counterclockwise me-1"></i>Решение не устраивает — переоткрыть обращение
+      </a>
+      <span style="font-size:.78rem;color:var(--brand-text-muted);" class="ms-2">
+        Откроется предпросмотр письма-возражения в ТП ЧЗ, текст можно отредактировать перед отправкой.
+      </span>
+    </div>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if case.reopen_reason %}
+  <div class="card-dark p-4 mb-3" style="border-left:3px solid var(--brand-danger);">
+    <div style="color:var(--brand-danger);font-size:.75rem;text-transform:uppercase;letter-spacing:.04em;margin-bottom:.4rem;font-weight:600;">
+      <i class="bi bi-arrow-counterclockwise me-1"></i>Переоткрыто
+      {% if case.reopened_at %}<span class="ms-1 text-lowercase">{{ case.reopened_at.strftime('%d.%m.%Y %H:%M') }}</span>{% endif %}
+    </div>
+    <div style="line-height:1.6;white-space:pre-wrap;font-size:.9rem;overflow-wrap:break-word;">{{ case.reopen_reason }}</div>
+  </div>
+  {% endif %}
+
+  {% if user.role.value == 'admin' %}
+  <!-- ══ Панель администратора: смена статуса ══ -->
+  <div class="card-dark p-4 mb-3">
+    <details {{ 'open' if request.query_params.get('msg') else '' }}>
+      <summary style="cursor:pointer;font-weight:700;font-size:.9rem;">
+        <i class="bi bi-shield-lock me-1" style="color:var(--brand-accent);"></i>Администрирование: изменить статус обращения
+      </summary>
+      <form method="post" action="/crpt-support/{{ case.sr_number }}/status" class="row g-2 align-items-end mt-2">
+        <div class="col-sm-4">
+          <label class="label-dark">Новый статус</label>
+          <select name="status" class="form-select form-dark">
+            {% for st in all_statuses %}
+            <option value="{{ st }}" {{ 'selected' if st == case.status.value }}>{{ cz.status_badge(st) | striptags | trim or st }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="col-sm-6">
+          <label class="label-dark">Комментарий / причина (опц.)</label>
+          <input type="text" name="reason" class="form-control form-dark" placeholder="Например: решение ЦРПТ не устраняет проблему">
+        </div>
+        <div class="col-sm-2">
+          <button type="submit" class="btn btn-accent w-100"><i class="bi bi-check2 me-1"></i>Применить</button>
+        </div>
+      </form>
+      <div style="font-size:.75rem;color:var(--brand-text-muted);margin-top:.5rem;">
+        Переоткрытие из «Решён»/«Закрыт» без письма доступно через этот же селект (→ IN_PROGRESS):
+        отсчёт 48 ч возобновится с продлением дедлайна. Для отправки возражения используйте кнопку выше.
+      </div>
+    </details>
   </div>
   {% endif %}
 
@@ -136,6 +194,11 @@
     <form method="post" action="/crpt-support/{{ case.sr_number }}/resume" class="d-inline">
       <button class="btn btn-outline-info"><i class="bi bi-play-circle me-1"></i>Возобновить</button>
     </form>
+    {% endif %}
+    {% if user.role.value == 'admin' and case.status.value in ('RESOLVED', 'CLOSED') and not case.result_text %}
+    <a href="/crpt-support/{{ case.sr_number }}/reopen" class="btn btn-outline-danger">
+      <i class="bi bi-arrow-counterclockwise me-1"></i>Переоткрыть обращение
+    </a>
     {% endif %}
   </div>
 
