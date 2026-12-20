@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% block title %}Переоткрытие {{ case.sr_number }}{% endblock %}
+
+{% block content %}
+<div class="row mt-4 justify-content-center"><div class="col-lg-9">
+
+  <nav style="font-size:.85rem;margin-bottom:1.5rem;">
+    <a href="/crpt-support/{{ case.sr_number }}" style="color:var(--brand-accent);text-decoration:none;"><i class="bi bi-arrow-left me-1"></i>Назад к обращению {{ case.sr_number }}</a>
+  </nav>
+
+  <div class="card-dark p-4 mb-3">
+    <h5 style="font-weight:700;">
+      <i class="bi bi-arrow-counterclockwise me-2" style="color:var(--brand-danger);"></i>
+      Переоткрытие обращения {{ case.sr_number or ('#' ~ case.id) }}
+    </h5>
+    <p style="font-size:.83rem;color:var(--brand-text-muted);">
+      Решение ТП Честного Знака вас не устраивает. Здесь формируется письмо-возражение
+      на <span class="mono">{{ preview.to }}</span> — его текст можно отредактировать перед отправкой.
+      После подтверждения обращение вернётся в статус «В работе», отсчёт 48 рабочих часов
+      возобновится с продлением дедлайна на время, проведённое в статусе «решено/закрыто».
+    </p>
+
+    {% if case.result_text %}
+    <div class="mb-3" style="background:var(--brand-dark);border:1px solid var(--brand-surface-light);border-radius:8px;padding:.9rem 1rem;">
+      <div class="label-dark mb-1">Решение ЦРПТ (будет процитировано в письме)</div>
+      <div style="white-space:pre-wrap;font-size:.85rem;max-height:12rem;overflow:auto;">{{ case.result_text | crpt_display_body }}</div>
+    </div>
+    {% endif %}
+
+    <form method="post" action="/crpt-support/{{ case.sr_number }}/reopen" enctype="multipart/form-data">
+      <div class="mb-3">
+        <label class="label-dark">Причина переоткрытия *</label>
+        <textarea name="reason" id="reasonBox" rows="3" class="form-control form-dark" required
+          placeholder="Например: предложенное решение не устраняет ошибку 202 при повторных попытках, проблема воспроизводится на обеих линиях…"></textarea>
+        <div style="font-size:.75rem;color:var(--brand-text-muted);margin-top:.3rem;">
+          Причина сохраняется в карточке обращения и подставляется в шаблон письма.
+        </div>
+      </div>
+
+      <div class="mb-3">
+        <label class="label-dark">Тема письма-возражения</label>
+        <input type="text" name="subject" class="form-control form-dark" value="{{ preview.subject }}">
+      </div>
+
+      <div class="mb-3">
+        <label class="label-dark">Текст письма (можно редактировать)</label>
+        <textarea name="body" id="bodyBox" rows="14" class="form-control form-dark mono">{{ preview.body }}</textarea>
+      </div>
+
+      <div class="mb-3">
+        <label class="label-dark">Дополнительные вложения (скриншоты, логи — опц.)</label>
+        <input type="file" name="files" multiple class="form-control form-dark" accept=".png,.jpg,.jpeg,.pdf,.txt,.log">
+      </div>
+
+      <div class="form-check mb-3">
+        <input class="form-check-input" type="checkbox" name="send_email" value="1" id="sendEmail" checked>
+        <label class="form-check-label" for="sendEmail" style="font-size:.85rem;">Отправить письмо-возражение в ТП ЦРПТ</label>
+      </div>
+
+      <button type="submit" class="btn btn-danger px-4"><i class="bi bi-arrow-counterclockwise me-1"></i>Переоткрыть обращение</button>
+      <a href="/crpt-support/{{ case.sr_number }}" class="btn btn-outline-secondary ms-2">Отмена</a>
+    </form>
+  </div>
+
+</div></div>
+
+<script>
+// Вставка причины в шаблон письма: если пользователь правил тело — обновляем блок основания
+document.getElementById('reasonBox').addEventListener('change', function () {
+  var box = document.getElementById('bodyBox');
+  var reason = this.value.trim();
+  var marker = 'Данное решение нас не устраивает. Основание для переоткрытия обращения:\n';
+  var idx = box.value.indexOf(marker);
+  if (idx === -1 || !reason) return;
+  var tail = box.value.slice(idx + marker.length);
+  var cut = tail.indexOf('\n\nПрошу возобновить');
+  if (cut === -1) return;
+  box.value = box.value.slice(0, idx + marker.length) + reason + tail.slice(cut);
+});
+</script>
+{% endblock %}

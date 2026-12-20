@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -23,7 +25,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
 from app.logging_config import get_logger
-from app.models import CrptCaseStatus, CrptEmail, CrptSupportCase, User
+from app.models import CrptCaseStatus, CrptEmail, CrptSupportCase, User, UserRole
 from app.security import get_current_user
 from app.services import crpt_email_service
 from app.utils.work_hours import (
@@ -45,6 +47,15 @@ UPLOAD_DIR = Path("app/static/uploads/crpt")
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def require_admin(current_user: User = Depends(get_current_user)) -> User:
+    """Доступ только для активной роли admin (см. также app/routers/admin.py)."""
+    if current_user.role != UserRole.admin:
+        raise HTTPException(status_code=403, detail="Доступ только для администраторов")
+    if not current_user.is_active:
+        raise HTTPException(status_code=403, detail="Аккаунт деактивирован")
+    return current_user
+
+
 # ──────────────────────────────────────────────
 # Вспомогательные функции
 # ──────────────────────────────────────────────
@@ -60,6 +71,32 @@ def _case_viewmodel(case: CrptSupportCase) -> dict:
         "overdue": is_overdue(case),
         "attachments": _load_attachments(case),
     }
+
+
+def _preview_attachments_html(files: list) -> str:
+    """HTML превью вложений (картинки inline, прочие — плашкой)."""
+    import base64 as b64
+    from pathlib import Path
+
+    parts = []
+    for f in files or []:
+        p = Path(f) if not isinstance(f, tuple) else None
+        name, data = (p.name, p.read_bytes()) if p else f
+        suffix = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+        size = len(data)
+        if suffix in ("png", "jpg", "jpeg", "gif", "webp") and size < 3_000_000:
+            uri = f"data:image/{'jpeg' if suffix in ('jpg','jpeg') else suffix};base64," + b64.b64encode(data).decode()
+            parts.append(
+                f'<div class="mb-2"><img src="{uri}" alt="{name}" '
+                f'style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--brand-surface-light);">'
+                f'<div style="font-size:.75rem;color:var(--brand-text-muted);" class="mt-1">{name} · {size//1024} КБ</div></div>'
+            )
+        else:
+            parts.append(
+                f'<span class="badge bg-secondary me-1 mono" title="{size} байт">'
+                f'<i class="bi bi-paperclip me-1"></i>{name}</span>'
+            )
+    return "".join(parts)
 
 
 def _load_attachments(case: CrptSupportCase) -> list[dict]:
@@ -203,6 +240,253 @@ async def crpt_case_create(
 
 
 # ──────────────────────────────────────────────
+# Предпросмотр письма в ТП ЧЗ (до отправки)
+# ──────────────────────────────────────────────
+
+_PREVIEW_TTL_SEC = 30 * 60  # state живёт 30 минут
+# Байты вложений между шагами «предпросмотр → отправка» (кратковременно, в памяти)
+_PREVIEW_MEMORY: dict[str, dict] = {}
+
+
+def _preview_state_save(request: Request, form: dict, files: list) -> None:
+    """Сохранить состояние формы предпросмотра в подписанном cookie.
+
+    SessionMiddleware в приложении не подключён, поэтому вместо request.session
+    используется httponly-cookie с HMAC-подписью (SECRET_KEY из app.security).
+    Вложения хранятся в памяти процесса (кратковременно, до отправки).
+    """
+    import base64
+    import json as _json
+    import time
+
+    from app.security import SECRET_KEY
+    from jose import jwt
+
+    payload = {
+        "form": form,
+        "exp": int(time.time()) + _PREVIEW_TTL_SEC,
+    }
+    token = jwt.encode(payload, SECRET_KEY, algorithm="HS256")
+    _PREVIEW_MEMORY[base64.b16encode(token.encode()).decode()] = {"files": files}
+    request.state.preview_cookie = ("crpt_preview", token)
+
+
+def _preview_state_load(request: Request) -> Optional[dict]:
+    """Прочитать и проверить state предпросмотра; None если нет/протух."""
+    import base64
+
+    from app.security import SECRET_KEY
+    from jose import JWTError, jwt
+
+    token = request.cookies.get("crpt_preview")
+    if not token:
+        return None
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
+    except JWTError:
+        return None
+    entry = _PREVIEW_MEMORY.pop(base64.b16encode(token.encode()).decode(), None)
+    if entry is None:
+        return None
+    payload["files"] = entry["files"]
+    return payload
+
+
+@router.post("/crpt-support/preview", response_class=HTMLResponse)
+async def crpt_email_preview(
+    request: Request,
+    subject: str = Form(...),
+    body: str = Form(...),
+    enterprise: str = Form(default=""),
+    inn: str = Form(default=""),
+    gtin: str = Form(default=""),
+    error_code: str = Form(default=""),
+    doc_id: str = Form(default=""),
+    api_error_object: str = Form(default=""),
+    related_internal_ticket_id: str = Form(default=""),
+    files: list[UploadFile] = File(default=[]),
+    current_user: User = Depends(get_current_user),
+):
+    """Собрать письмо и показать предпросмотр БЕЗ отправки. Текст можно отредактировать."""
+    persisted = crpt_email_service.persist_uploads(files)
+    form = {
+        "subject": subject.strip(),
+        "body": body.strip(),
+        "enterprise": enterprise.strip(),
+        "inn": inn.strip(),
+        "gtin": gtin.strip(),
+        "error_code": error_code.strip(),
+        "doc_id": doc_id.strip(),
+        "api_error_object": api_error_object.strip(),
+        "related_internal_ticket_id": related_internal_ticket_id.strip(),
+    }
+    preview = crpt_email_service.build_new_email_preview(
+        subject=form["subject"],
+        body=form["body"],
+        enterprise=form["enterprise"] or None,
+        inn=form["inn"] or None,
+        files=persisted,
+    )
+    _preview_state_save(request, form, persisted)
+    response = templates.TemplateResponse("crpt_support/preview.html", {
+        "request": request,
+        "user": current_user,
+        "preview": preview,
+        "attachments_html": _preview_attachments_html(persisted),
+        "form": form,
+    })
+    cookie = getattr(request.state, "preview_cookie", None)
+    if cookie:
+        response.set_cookie(cookie[0], cookie[1], max_age=_PREVIEW_TTL_SEC,
+                            httponly=True, samesite="lax")
+    return response
+
+
+@router.post("/crpt-support/preview/send")
+async def crpt_email_preview_send(
+    request: Request,
+    subject: str = Form(...),
+    body: str = Form(...),              # полный текст письма (правится на шаге предпросмотра)
+    body_edit: str = Form(default=""),  # либо только текст проблемы — шапку соберёт build_email_body
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Отправить письмо после просмотра/редактирования текста на шаге предпросмотра.
+
+    Отправляется именно тот текст, который пользователь видел/правил в предпросмотре:
+      • если заполнено полное тело (body) — уходит как есть;
+      • иначе из body_edit заново собирается письмо со стандартной шапкой.
+    """
+    from app import config
+
+    state = _preview_state_load(request)
+    if not state:
+        raise HTTPException(status_code=400,
+                            detail="Данные предпросмотра не найдены или устарели — начните с формы обращения")
+    form = state["form"]
+    rel_id = int(form["related_internal_ticket_id"]) if form["related_internal_ticket_id"].isdigit() else None
+
+    enterprise = form["enterprise"] or None
+    inn = form["inn"] or None
+    full_body = body.strip()
+    if not full_body:
+        full_body = crpt_email_service.build_email_body(
+            enterprise or config.ENTERPRISE_DEFAULTS["enterprise_name"],
+            inn or config.ENTERPRISE_DEFAULTS["inn"],
+            body_edit.strip(),
+        )
+
+    try:
+        case = crpt_email_service.create_crpt_ticket_raw_body(
+            db=db,
+            subject=subject.strip(),
+            full_body=full_body,  # отредактированный пользователем текст уходит без изменений
+            enterprise=enterprise,
+            inn=inn,
+            files=state["files"],
+            gtin=form["gtin"] or None,
+            error_code=form["error_code"] or None,
+            doc_id=form["doc_id"] or None,
+            api_error_object=form["api_error_object"] or None,
+            related_internal_ticket_id=rel_id,
+            created_by_id=current_user.id,
+        )
+    except Exception as exc:
+        logger.exception("Не удалось создать кейс ТП ЧЗ (после предпросмотра)")
+        raise HTTPException(status_code=500, detail=f"Ошибка отправки письма в ТП ЦРПТ: {exc}")
+
+    target = f"/crpt-support/{case.sr_number}" if case.sr_number else "/crpt-support?created=1"
+    response = RedirectResponse(url=target, status_code=303)
+    response.delete_cookie("crpt_preview")
+    return response
+
+
+# ──────────────────────────────────────────────
+# Управление статусами (admin): смена статуса и переоткрытие
+# ──────────────────────────────────────────────
+@router.post("/crpt-support/{sr_number}/status")
+def crpt_case_set_status(
+    sr_number: str,
+    status: str = Form(...),
+    reason: str = Form(default=""),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Сменить статус обращения вручную (только admin).
+
+    Переоткрытие (RESOLVED/CLOSED -> IN_PROGRESS) без письма-возражения —
+    просто возвращает кейс в работу с продлением дедлайна.
+    """
+    try:
+        new_status = CrptCaseStatus(status.strip().upper())
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"Неизвестный статус: {status!r}")
+    case = _get_case_by_sr(db, sr_number)
+    message = crpt_email_service.set_case_status(db, case, new_status, reason=reason.strip() or None)
+    return RedirectResponse(url=f"/crpt-support/{case.sr_number}?msg={quote(message)}", status_code=303)
+
+
+@router.get("/crpt-support/{sr_number}/reopen", response_class=HTMLResponse)
+def crpt_case_reopen_form(
+    sr_number: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Предпросмотр письма-возражения перед переоткрытием (текст можно отредактировать)."""
+    case = _get_case_by_sr(db, sr_number)
+    if case.status not in (CrptCaseStatus.RESOLVED, CrptCaseStatus.CLOSED):
+        raise HTTPException(status_code=400,
+                            detail="Переоткрыть можно только решённое или закрытое обращение")
+    preview = crpt_email_service.build_reopen_email_preview(case, reason="")
+    return templates.TemplateResponse("crpt_support/reopen.html", {
+        "request": request,
+        "user": current_user,
+        "case": case,
+        "preview": preview,
+    })
+
+
+@router.post("/crpt-support/{sr_number}/reopen")
+async def crpt_case_reopen(
+    sr_number: str,
+    reason: str = Form(...),
+    subject: str = Form(default=""),
+    body: str = Form(default=""),
+    send_email: str = Form(default="1"),
+    files: list[UploadFile] = File(default=[]),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_admin),
+):
+    """Переоткрыть обращение: решение ТП ЦРПТ не устраивает.
+
+    Отправляет в ТП ЧЗ письмо-возражение (текст — отредактированный вариант
+    предпросмотра) и возвращает кейс в IN_PROGRESS с продлением регламента.
+    """
+    case = _get_case_by_sr(db, sr_number)
+    if case.status not in (CrptCaseStatus.RESOLVED, CrptCaseStatus.CLOSED):
+        raise HTTPException(status_code=400,
+                            detail=f"Кейс в статусе «{case.status.value}» — переоткрытие недоступно")
+    if not reason.strip():
+        raise HTTPException(status_code=400, detail="Укажите причину переоткрытия")
+
+    persisted = crpt_email_service.persist_uploads(files)
+    result = crpt_email_service.reopen_with_objection(
+        db=db,
+        case=case,
+        reason=reason.strip(),
+        files=persisted,
+        send_email=send_email == "1",
+        custom_body=body,
+        custom_subject=subject,
+    )
+    msg = "Обращение переоткрыто"
+    msg += ", письмо-возражение отправлено в ТП ЦРПТ" if result["email_sent"] else " (письмо НЕ отправлено: SMTP не настроен или отправка отменена)"
+    target = f"/crpt-support/{case.sr_number or case.id}?msg={quote(msg)}"
+    return RedirectResponse(url=target, status_code=303)
+
+
+# ──────────────────────────────────────────────
 # GET /crpt-support/<sr> — детали + лента переписки
 # ──────────────────────────────────────────────
 @router.get("/crpt-support/{sr_number}", response_class=HTMLResponse)
@@ -234,6 +518,7 @@ def crpt_case_detail(
         "user": current_user,
         **vm,
         "timeline": timeline,
+        "all_statuses": [s.value for s in CrptCaseStatus],
     })
 
 
